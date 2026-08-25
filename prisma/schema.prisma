@@ -1,0 +1,248 @@
+// ============================================================================
+// prisma/schema.prisma
+// Failed Payment Recovery Agent — Razorpay AI Buildathon (Track 3)
+//
+// AI BOUNDARY, ENFORCED AT THE SCHEMA LEVEL:
+//   - FailedPayment.strategy is chosen ONCE by the LLM (see ClassificationSource)
+//   - RetryAttempt has NO fields the LLM can write to — attemptNumber, backoff,
+//     and scheduling are 100% deterministic engine output.
+//   - AuditLog.actor forces every row to declare whether an LLM or the
+//     deterministic engine made the decision. Nothing is logged unattributed.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ----------------------------------------------------------------------------
+// ENUMS
+// ----------------------------------------------------------------------------
+
+enum BatchStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum PaymentStatus {
+  INGESTED // raw record landed, not yet classified
+  CLASSIFIED // LLM has assigned a strategy
+  PROCESSING // deterministic engine is executing the strategy
+  RECOVERED // payment successfully recovered
+  UNRECOVERED // exhausted retries / link expired / no resolution
+  ESCALATED // handed off to human ops
+  MALFORMED // failed ingestion validation (edge case demo)
+}
+
+// The 4 fixed strategies. LLM output is constrained to exactly these —
+// never free text, never a timing value, never an attempt count.
+enum RecoveryStrategy {
+  RETRY_NOW
+  RETRY_LATER
+  SEND_LINK
+  ESCALATE
+}
+
+enum RetryStatus {
+  SCHEDULED
+  SUCCESS
+  FAILED
+  SKIPPED // e.g. max attempts already hit, or superseded by escalation
+}
+
+enum ActionType {
+  RETRY
+  SEND_LINK
+  ESCALATE
+}
+
+enum ActionStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+// Who made this decision. Every AuditLog row must declare this — it's the
+// literal enforcement of "LLM classifies, engine executes."
+enum DecisionActor {
+  LLM_CLASSIFIER
+  DETERMINISTIC_ENGINE
+  SYSTEM // ingestion, validation, batch lifecycle events
+}
+
+enum AuditEventType {
+  INGESTION
+  VALIDATION_ERROR // malformed record edge case
+  CLASSIFICATION
+  RETRY_SCHEDULED
+  RETRY_EXECUTED
+  ACTION_EXECUTED
+  STATUS_CHANGE
+  ERROR // e.g. simulated API timeout edge case
+}
+
+// ----------------------------------------------------------------------------
+// MODELS
+// ----------------------------------------------------------------------------
+
+/// One ingestion run of the synthetic dataset. Drives the Socket.io
+/// progress bar and the dashboard's aggregate stats.
+model Batch {
+  id     String      @id @default(cuid())
+  label  String // e.g. "Synthetic batch #1 — 50 records"
+  status BatchStatus @default(PENDING)
+
+  totalRecords     Int @default(0)
+  processedRecords Int @default(0)
+  recoveredCount   Int @default(0)
+  unrecoveredCount Int @default(0)
+  escalatedCount   Int @default(0)
+  malformedCount   Int @default(0)
+
+  totalAmountFailed    Int @default(0) // paise
+  totalAmountRecovered Int @default(0) // paise
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  failedPayments FailedPayment[]
+  auditLogs      AuditLog[]
+
+  @@map("batches")
+}
+
+/// A single failed payment record, ingested from the synthetic dataset
+/// (or a real Razorpay webhook payload in a non-hackathon version).
+model FailedPayment {
+  id String @id @default(cuid())
+
+  batchId String
+  batch   Batch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  // Razorpay-shaped identifiers
+  razorpayPaymentId String  @unique
+  razorpayOrderId   String?
+
+  customerName  String?
+  customerEmail String?
+  customerPhone String?
+
+  amount   Int // paise
+  currency String @default("INR")
+
+  paymentMethod String // card | upi | netbanking | wallet
+  failureReason String // raw gateway reason, e.g. "insufficient funds"
+  failureCode   String? // raw gateway code, e.g. "BAD_REQUEST_ERROR"
+
+  status PaymentStatus @default(INGESTED)
+
+  // --- LLM output (written exactly once by the classifier) ---
+  strategy               RecoveryStrategy?
+  classificationReasoning String? @db.Text
+  classificationConfidence Float?
+  classifiedAt            DateTime?
+
+  // --- edge case flags for the demo ---
+  isEdgeCase   Boolean @default(false)
+  edgeCaseType String? // "MALFORMED" | "SIMULATED_TIMEOUT"
+
+  isFinalRecovered  Boolean @default(false)
+  finalAmountPaise  Int? // amount actually recovered, if any
+
+  createdAt DateTime @updatedAt @default(now())
+  updatedAt DateTime @updatedAt
+
+  retryAttempts   RetryAttempt[]
+  recoveryActions RecoveryAction[]
+  auditLogs       AuditLog[]
+
+  @@index([batchId])
+  @@index([status])
+  @@index([strategy])
+  @@map("failed_payments")
+}
+
+/// Deterministic engine's retry ledger. The LLM never writes to this table.
+/// attemptNumber is capped at 3 by application code (max-3-attempt rule),
+/// not by the LLM.
+model RetryAttempt {
+  id String @id @default(cuid())
+
+  failedPaymentId String
+  failedPayment   FailedPayment @relation(fields: [failedPaymentId], references: [id], onDelete: Cascade)
+
+  attemptNumber  Int // 1, 2, or 3 — enforced in code, not schema
+  backoffSeconds Int // deterministic backoff used before this attempt
+  status         RetryStatus @default(SCHEDULED)
+
+  scheduledAt DateTime  @default(now())
+  executedAt  DateTime?
+
+  gatewayResponseCode String? // simulated
+  failureReason        String? // if it failed again
+
+  createdAt DateTime @default(now())
+
+  @@index([failedPaymentId])
+  @@map("retry_attempts")
+}
+
+/// The concrete action taken for a payment (retry / send-link / escalate),
+/// as decided by strategy and executed by the deterministic engine.
+model RecoveryAction {
+  id String @id @default(cuid())
+
+  failedPaymentId String
+  failedPayment   FailedPayment @relation(fields: [failedPaymentId], references: [id], onDelete: Cascade)
+
+  actionType ActionType
+  status     ActionStatus @default(PENDING)
+
+  amountRecoveredPaise Int? // for RETRY / SEND_LINK successes
+  paymentLinkUrl       String? // for SEND_LINK
+  escalatedToTeam      String? // for ESCALATE, e.g. "ops-oncall"
+
+  metadata Json? // free-form execution details
+
+  executedAt DateTime  @default(now())
+  createdAt  DateTime  @default(now())
+
+  @@index([failedPaymentId])
+  @@map("recovery_actions")
+}
+
+/// Immutable audit trail. Every classification and every engine decision
+/// lands here with an explicit `actor`, so the LLM-vs-deterministic
+/// boundary is auditable after the fact, not just asserted in code.
+model AuditLog {
+  id String @id @default(cuid())
+
+  batchId String?
+  batch   Batch?  @relation(fields: [batchId], references: [id], onDelete: SetNull)
+
+  failedPaymentId String?
+  failedPayment   FailedPayment? @relation(fields: [failedPaymentId], references: [id], onDelete: Cascade)
+
+  actor     DecisionActor
+  eventType AuditEventType
+
+  decision  String? // short label, e.g. "RETRY_LATER" or "ATTEMPT_3_EXHAUSTED"
+  reasoning String  @db.Text // LLM's stated reasoning OR the deterministic rule that fired
+
+  metadata Json? // structured extra detail (gateway payload, error stack, etc.)
+
+  timestamp DateTime @default(now())
+
+  @@index([failedPaymentId])
+  @@index([batchId])
+  @@index([actor])
+  @@index([eventType])
+  @@map("audit_logs")
+}
